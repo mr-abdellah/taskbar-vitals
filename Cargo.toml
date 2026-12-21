@@ -1,8 +1,8 @@
 [package]
 name = "vitals"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Tiny CPU / RAM / GPU monitor for Windows"
+description = "Tiny CPU / RAM / GPU monitor and weather, inside the Windows taskbar"
 
 [dependencies]
 windows-numerics = "0.3"
@@ -10,7 +10,12 @@ windows-numerics = "0.3"
 [dependencies.windows]
 version = "0.62"
 features = [
+  "Devices_Geolocation",
+  "Foundation",
   "Win32_Foundation",
+  "Win32_Globalization",
+  "Win32_Networking_WinHttp",
+  "Win32_System_Com",
   "Win32_Graphics_Direct2D",
   "Win32_Graphics_Direct2D_Common",
   "Win32_Graphics_DirectWrite",

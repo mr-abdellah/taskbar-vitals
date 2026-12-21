@@ -1,16 +1,21 @@
 #![windows_subsystem = "windows"]
-//! Vitals: CPU, RAM and GPU usage as a tray icon.
-//! Hover for the numbers, click for graphs, right-click for options.
+//! Vitals: CPU, RAM and GPU usage plus the weather, inside the left end of the taskbar.
+//! Click the strip for 60-second graphs, right-click it for options.
+//! An optional tray icon shows the same numbers.
 
 mod autostart;
 mod metrics;
+mod settings;
+mod strip;
 mod tray;
 mod ui;
+mod weather;
 
 use metrics::{Cpu, Memory, Nvml};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
+use strip::{Strip, WM_STRIP_CLICK, WM_STRIP_GONE, WM_STRIP_MENU, WM_STRIP_REDRAW};
 use tray::Tray;
 use ui::{Painter, Row, HEIGHT, WIDTH};
 use windows::core::{w, Result, PCSTR, PCWSTR};
@@ -32,23 +37,32 @@ const MARGIN: f32 = 12.0;
 const WM_TRAY: u32 = WM_APP + 1;
 /// Sent by a second start of the program.
 const WM_OPEN: u32 = WM_APP + 2;
+/// A new weather reading (or a failed attempt) is in.
+const WM_WEATHER: u32 = WM_APP + 3;
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 const MENU_AUTOSTART: usize = 1;
 const MENU_CLOSE: usize = 2;
+const MENU_CELSIUS: usize = 3;
+const MENU_FAHRENHEIT: usize = 4;
+const MENU_TRAY: usize = 5;
 
 struct App {
+    instance: HINSTANCE,
     cpu: Cpu,
     nvml: Option<Nvml>,
     gpu_wait: u32,
     rows: [Row; 3],
     painter: Painter,
     tray: Tray,
+    tray_on: bool,
+    strip: Option<Strip>,
     hidden_at: Option<Instant>,
 }
 
-// Only ever borrowed for a moment: never across a call that can send window messages.
+// Only ever borrowed for a moment: never across a call that can send window messages
+// to this thread's windows (the strip's own window procedure never borrows it).
 thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
 
 fn with_app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
@@ -83,7 +97,23 @@ impl App {
                 self.rows[2].push(None, "not available".into());
             }
         }
-        self.tray.update(&self.rows);
+        if self.tray_on {
+            self.tray.update(&self.rows);
+        }
+        self.draw_strip();
+    }
+
+    /// Draws the strip, first putting it (back) on the taskbar if needed.
+    fn draw_strip(&mut self) {
+        if self.strip.as_ref().is_some_and(|s| !s.alive()) {
+            self.strip = None;
+        }
+        if self.strip.is_none() {
+            self.strip = Strip::new(self.instance);
+        }
+        if let Some(strip) = &mut self.strip {
+            let _ = strip.draw(&self.rows, weather::now());
+        }
     }
 }
 
@@ -136,13 +166,19 @@ fn main() -> Result<()> {
         set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0 as u32);
         set(DWMWA_BORDER_COLOR, 0x0038302c); // 0x00BBGGRR
 
+        strip::register(instance, hwnd)?;
+        weather::start(hwnd, WM_WEATHER);
+
         let mut app = App {
+            instance,
             cpu: Cpu::default(),
             nvml: Nvml::open(),
             gpu_wait: GPU_RETRY,
             rows: [Row::new("CPU"), Row::new("RAM"), Row::new("GPU")],
             painter: Painter::new()?,
             tray: Tray::new(hwnd, WM_TRAY),
+            tray_on: settings::tray(),
+            strip: None,
             hidden_at: None,
         };
         // CPU load needs two readings.
@@ -159,6 +195,10 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn unpack(lp: LPARAM) -> POINT {
+    POINT { x: lp.0 as i16 as i32, y: (lp.0 >> 16) as i16 as i32 }
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -187,19 +227,22 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 // Version 4 icons: event in the low word, icon position in wParam.
                 let at = POINT { x: wp.0 as i16 as i32, y: (wp.0 >> 16) as i16 as i32 };
                 match lp.0 as u32 & 0xffff {
-                    NIN_SELECT | NIN_KEYSELECT => {
-                        // Clicking the icon takes the focus, which has just hidden an open
-                        // panel. So a click right after hiding means "close".
-                        let just_hidden = with_app(|a| a.hidden_at)
-                            .flatten()
-                            .is_some_and(|t| t.elapsed() < Duration::from_millis(300));
-                        if !just_hidden {
-                            open(hwnd, at);
-                        }
-                    }
+                    NIN_SELECT | NIN_KEYSELECT => toggle(hwnd, at),
                     WM_CONTEXTMENU => menu(hwnd, at),
                     _ => {}
                 }
+            }
+            WM_STRIP_CLICK => toggle(hwnd, unpack(lp)),
+            WM_STRIP_MENU => menu(hwnd, unpack(lp)),
+            WM_STRIP_REDRAW | WM_WEATHER => {
+                with_app(App::draw_strip);
+            }
+            WM_STRIP_GONE => {
+                with_app(|a| {
+                    if a.strip.as_ref().is_some_and(|s| s.hwnd.0 as isize == lp.0) {
+                        a.strip = None;
+                    }
+                });
             }
             WM_OPEN => {
                 // No icon was clicked: use the corner of the main screen.
@@ -212,19 +255,41 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_ACTIVATE if wp.0 & 0xffff == WA_INACTIVE as usize => hide(hwnd),
             WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => hide(hwnd),
             WM_DESTROY => {
-                with_app(|a| a.tray.remove());
+                // Taken out first: dropping the strip destroys its window.
+                let strip = with_app(|a| {
+                    a.tray.remove();
+                    a.strip.take()
+                });
+                drop(strip);
                 PostQuitMessage(0);
             }
             _ if msg == TASKBAR_CREATED.load(Ordering::Relaxed) && msg != 0 => {
-                with_app(|a| {
+                let old = with_app(|a| {
                     a.tray.lost();
-                    a.tray.update(&a.rows);
+                    if a.tray_on {
+                        a.tray.update(&a.rows);
+                    }
+                    a.strip.take()
                 });
+                drop(old);
+                with_app(App::draw_strip);
             }
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
     LRESULT(0)
+}
+
+/// Opens the panel, unless this click is the one that just closed it.
+unsafe fn toggle(hwnd: HWND, at: POINT) {
+    // Clicking the icon or strip takes the focus, which has just hidden an open panel.
+    // So a click right after hiding means "close".
+    let just_hidden = with_app(|a| a.hidden_at)
+        .flatten()
+        .is_some_and(|t| t.elapsed() < Duration::from_millis(300));
+    if !just_hidden {
+        open(hwnd, at);
+    }
 }
 
 /// Shows the panel centred on `at`, just above the taskbar of that screen.
@@ -255,10 +320,16 @@ unsafe fn hide(hwnd: HWND) {
 }
 
 unsafe fn menu(hwnd: HWND, at: POINT) {
-    let autostart = autostart::enabled();
     let Ok(menu) = CreatePopupMenu() else { return };
-    let check = if autostart { MF_CHECKED } else { MF_UNCHECKED };
-    let _ = AppendMenuW(menu, MF_STRING | check, MENU_AUTOSTART, w!("Start with Windows"));
+    let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
+    let fahrenheit = settings::fahrenheit();
+    let tray_on = settings::tray();
+    let autostart = autostart::enabled();
+    let _ = AppendMenuW(menu, MF_STRING | check(!fahrenheit), MENU_CELSIUS, w!("Celsius (°C)"));
+    let _ = AppendMenuW(menu, MF_STRING | check(fahrenheit), MENU_FAHRENHEIT, w!("Fahrenheit (°F)"));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    let _ = AppendMenuW(menu, MF_STRING | check(tray_on), MENU_TRAY, w!("Tray icon"));
+    let _ = AppendMenuW(menu, MF_STRING | check(autostart), MENU_AUTOSTART, w!("Start with Windows"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, MENU_CLOSE, w!("Close Vitals"));
     let _ = SetForegroundWindow(hwnd); // otherwise a click elsewhere leaves the menu open
@@ -267,6 +338,21 @@ unsafe fn menu(hwnd: HWND, at: POINT) {
     let _ = DestroyMenu(menu);
     match picked.0 as usize {
         MENU_AUTOSTART => autostart::set(!autostart),
+        MENU_CELSIUS | MENU_FAHRENHEIT => {
+            settings::set_units(if picked.0 as usize == MENU_CELSIUS { 1 } else { 2 });
+            weather::refresh();
+        }
+        MENU_TRAY => {
+            settings::set_tray(!tray_on);
+            with_app(|a| {
+                a.tray_on = !tray_on;
+                if a.tray_on {
+                    a.tray.update(&a.rows);
+                } else {
+                    a.tray.remove();
+                }
+            });
+        }
         MENU_CLOSE => {
             let _ = DestroyWindow(hwnd);
         }
