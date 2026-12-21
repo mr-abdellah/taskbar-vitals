@@ -3,6 +3,11 @@ name = "vitals"
 version = "0.2.0"
 edition = "2021"
 description = "Tiny CPU / RAM / GPU monitor and weather, inside the Windows taskbar"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/mr-abdellah/taskbar-vitals"
+keywords = ["windows", "taskbar", "system-monitor", "gpu", "weather"]
+categories = ["gui", "os::windows-apis"]
 
 [dependencies]
 windows-numerics = "0.3"
