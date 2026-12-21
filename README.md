@@ -28,10 +28,15 @@ of the Windows 11 taskbar, where the Widgets weather button normally sits. Click
 
 ## Install
 
-1. Build `vitals.exe` (see [Build from source](#build-from-source)) and put it somewhere permanent, for example
-   `%LOCALAPPDATA%\Programs\vitals\vitals.exe`.
+1. Download **`vitals.exe`** from the
+   [latest release](https://github.com/mr-abdellah/taskbar-vitals/releases/latest)
+   and put it somewhere permanent, for example `%LOCALAPPDATA%\Programs\vitals\vitals.exe`.
 2. Run it. The strip appears at the left end of the taskbar.
 3. Right-click the strip and tick **Start with Windows**.
+
+The exe is not code-signed, so Windows SmartScreen may say "Windows protected your PC" the
+first time: choose **More info > Run anyway**. Each release lists the file's SHA-256, which you
+can compare with `Get-FileHash vitals.exe` in PowerShell. Or [build it yourself](#build-from-source).
 
 Windows 11 shows its own Widgets weather button in the same place. Turn it off in
 **Settings > Personalization > Taskbar > Widgets** (Win+W still opens Widgets).
