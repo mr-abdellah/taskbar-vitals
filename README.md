@@ -16,6 +16,8 @@ of the Windows 11 taskbar, where the Widgets weather button normally sits. Click
   when the taskbar auto-hides.
 - **CPU, RAM and GPU at a glance.** A ring and a percentage for each, updated every second.
   Values of 90% and above turn orange.
+- **Claude Code limits** (optional): how much of your 5-hour and weekly plan limit is used, and
+  when each resets. See [Claude Code usage](#claude-code-usage).
 - **Weather** with a Fluent color icon, temperature and conditions, updated every 15 minutes.
   °C or °F, following your Windows region by default.
 - **Graphs on click.** 60 seconds of history for CPU, RAM and GPU, with used/total memory,
@@ -51,6 +53,29 @@ delete the exe. Settings live in `HKCU\Software\Vitals`; delete that key too if 
 | Click the strip | Opens the graph panel above it; click again or press Esc to close |
 | Right-click the strip | °C / °F, tray icon on/off, Start with Windows, Close |
 | Run `vitals.exe` again | Opens the panel of the copy that is already running |
+
+## Claude Code usage
+
+Claude Code passes your plan limits to its status line command. `tools/claude-usage.sh` is such a
+command: it saves the numbers for Vitals and prints nothing. It needs Bash (on Windows, the one
+that comes with Git) and a Claude subscription.
+
+1. Create the folder `%LOCALAPPDATA%\Vitals` and copy `tools/claude-usage.sh` to `~/.claude/`.
+2. Add this to `~/.claude/settings.json`, with your own user name:
+
+```json
+"statusLine": {
+  "type": "command",
+  "command": "bash ~/.claude/claude-usage.sh C:/Users/YOU/AppData/Local/Vitals/claude-windows.txt"
+}
+```
+
+For Claude Code inside WSL, do the same there with
+`/mnt/c/Users/YOU/AppData/Local/Vitals/claude-wsl.txt`. Vitals combines both, so use one account.
+
+Vitals shows the limits Claude Code reports; sometimes that is only the weekly one.
+The numbers refresh with every Claude Code answer. Use in the Claude app or on the web counts
+towards the same limits, but shows up only after the next Claude Code answer.
 
 ## Requirements
 

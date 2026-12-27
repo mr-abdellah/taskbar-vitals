@@ -1,5 +1,6 @@
 //! Drawing. Uses Direct2D's software target: it redraws once a second, and this way
 //! the GPU driver is never loaded and the monitor does not show up in its own numbers.
+use crate::claude::Usage;
 use std::collections::VecDeque;
 use windows::core::{w, Result};
 use windows::Win32::Foundation::HWND;
@@ -8,13 +9,19 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows_numerics::Vector2;
 
 pub const WIDTH: f32 = 280.0;
-pub const HEIGHT: f32 = TOP * 2.0 + ROW * 3.0 + GAP * 2.0;
+/// Height of the panel, with this many Claude limits.
+pub fn height(limits: usize) -> f32 {
+    TOP * 2.0 + ROW * 3.0 + GAP * 2.0 + (GAP + LIMIT) * limits as f32
+}
 /// Points in a graph, one per second.
 pub const HISTORY: usize = 60;
 
 const TOP: f32 = 14.0;
 const SIDE: f32 = 18.0;
 const ROW: f32 = 58.0;
+/// A Claude limit: the same text line, with a bar instead of a graph.
+const LIMIT: f32 = 35.0;
+const BAR: f32 = 4.0;
 const GAP: f32 = 12.0;
 const TEXT_H: f32 = 26.0;
 
@@ -95,7 +102,14 @@ impl Painter {
         self.target = None;
     }
 
-    pub fn paint(&mut self, hwnd: HWND, size: (u32, u32), dpi: f32, rows: &[Row]) -> Result<()> {
+    pub fn paint(
+        &mut self,
+        hwnd: HWND,
+        size: (u32, u32),
+        dpi: f32,
+        rows: &[Row; 3],
+        usage: &[Usage],
+    ) -> Result<()> {
         if self.target.is_none() {
             let props = D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
@@ -118,7 +132,11 @@ impl Painter {
                 .iter()
                 .enumerate()
                 .try_for_each(|(i, row)| self.row(&target, TOP + i as f32 * (ROW + GAP), row));
-            target.EndDraw(None, None).and(rows)
+            let limits = usage.iter().enumerate().try_for_each(|(i, limit)| {
+                let y = TOP + (ROW + GAP) * 3.0 + i as f32 * (LIMIT + GAP);
+                self.limit(&target, y, limit)
+            });
+            target.EndDraw(None, None).and(rows).and(limits)
         };
         if drawn.is_err() {
             self.reset();
@@ -128,20 +146,7 @@ impl Painter {
 
     unsafe fn row(&self, t: &ID2D1HwndRenderTarget, y: f32, row: &Row) -> Result<()> {
         let right = WIDTH - SIDE;
-        let hot = row.value.is_some_and(|v| v >= HOT_FROM);
-        let accent = if hot { HOT } else { ACCENT };
-        let value = row.value.map_or("–".into(), |v| format!("{v:.0}%"));
-        let text = |s: &str, f: &IDWriteTextFormat, x: f32, bottom: f32, rgb: u32| -> Result<()> {
-            let s: Vec<u16> = s.encode_utf16().collect();
-            let area = D2D_RECT_F { left: x, top: y, right, bottom: y + bottom };
-            let brush = t.CreateSolidColorBrush(&color(rgb, 1.0), None)?;
-            t.DrawText(&s, f, &area, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-            Ok(())
-        };
-        // The bottoms differ so the three font sizes share one baseline.
-        text(row.label, &self.label, SIDE, TEXT_H - 3.0, TEXT)?;
-        text(&row.detail, &self.detail, SIDE + 40.0, TEXT_H - 3.2, MUTED)?;
-        text(&value, &self.value, SIDE, TEXT_H - 1.5, if hot { HOT } else { TEXT })?;
+        let accent = self.line(t, y, 40.0, (row.label, &row.detail, row.value))?;
 
         let (top, bottom) = (y + TEXT_H + 5.0, y + ROW);
         let line = t.CreateSolidColorBrush(&color(MUTED, 0.25), None)?;
@@ -172,6 +177,47 @@ impl Painter {
         t.FillGeometry(&self.shape(&points, Some(&floor))?, &fill, None);
         let stroke = t.CreateSolidColorBrush(&color(accent, 1.0), None)?;
         t.DrawGeometry(&self.shape(&points, None)?, &stroke, 1.5, None);
+        Ok(())
+    }
+
+    /// Label, detail and percentage on one line. Returns the colour that goes with the value.
+    unsafe fn line(
+        &self,
+        t: &ID2D1HwndRenderTarget,
+        y: f32,
+        indent: f32,
+        (label, detail, value): (&str, &str, Option<f32>),
+    ) -> Result<u32> {
+        let hot = value.is_some_and(|v| v >= HOT_FROM);
+        let number = value.map_or("–".into(), |v| format!("{v:.0}%"));
+        let text = |s: &str, f: &IDWriteTextFormat, x: f32, bottom: f32, rgb: u32| -> Result<()> {
+            let s: Vec<u16> = s.encode_utf16().collect();
+            let area = D2D_RECT_F { left: x, top: y, right: WIDTH - SIDE, bottom: y + bottom };
+            let brush = t.CreateSolidColorBrush(&color(rgb, 1.0), None)?;
+            t.DrawText(&s, f, &area, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            Ok(())
+        };
+        // The bottoms differ so the three font sizes share one baseline.
+        text(label, &self.label, SIDE, TEXT_H - 3.0, TEXT)?;
+        text(detail, &self.detail, SIDE + indent, TEXT_H - 3.2, MUTED)?;
+        text(&number, &self.value, SIDE, TEXT_H - 1.5, if hot { HOT } else { TEXT })?;
+        Ok(if hot { HOT } else { ACCENT })
+    }
+
+    unsafe fn limit(&self, t: &ID2D1HwndRenderTarget, y: f32, limit: &Usage) -> Result<()> {
+        let accent = self.line(t, y, 74.0, (limit.label, &limit.detail, Some(limit.used)))?;
+        let bar = |share: f32, rgb: u32, a: f32| -> Result<()> {
+            let right = SIDE + (WIDTH - SIDE * 2.0) * share;
+            let rect = D2D_RECT_F { left: SIDE, top: y + LIMIT - BAR, right, bottom: y + LIMIT };
+            let shape = D2D1_ROUNDED_RECT { rect, radiusX: BAR / 2.0, radiusY: BAR / 2.0 };
+            t.FillRoundedRectangle(&shape, &t.CreateSolidColorBrush(&color(rgb, a), None)?);
+            Ok(())
+        };
+        bar(1.0, MUTED, 0.25)?;
+        let share = limit.used.clamp(0.0, 100.0) / 100.0;
+        if share > 0.0 {
+            bar(share, accent, 1.0)?;
+        }
         Ok(())
     }
 

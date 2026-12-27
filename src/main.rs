@@ -1,9 +1,10 @@
 #![windows_subsystem = "windows"]
-//! Vitals: CPU, RAM and GPU usage plus the weather, inside the left end of the taskbar.
+//! Vitals: CPU, RAM, GPU and Claude Code usage plus the weather, inside the left end of the taskbar.
 //! Click the strip for 60-second graphs, right-click it for options.
 //! An optional tray icon shows the same numbers.
 
 mod autostart;
+mod claude;
 mod metrics;
 mod settings;
 mod strip;
@@ -11,13 +12,14 @@ mod tray;
 mod ui;
 mod weather;
 
+use claude::{Claude, Usage};
 use metrics::{Cpu, Memory, Nvml};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use strip::{Strip, WM_STRIP_CLICK, WM_STRIP_GONE, WM_STRIP_MENU, WM_STRIP_REDRAW};
 use tray::Tray;
-use ui::{Painter, Row, HEIGHT, WIDTH};
+use ui::{Painter, Row, WIDTH};
 use windows::core::{w, Result, PCSTR, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::{Dwm::*, Gdi::*};
@@ -54,6 +56,8 @@ struct App {
     nvml: Option<Nvml>,
     gpu_wait: u32,
     rows: [Row; 3],
+    claude: Claude,
+    usage: Vec<Usage>,
     painter: Painter,
     tray: Tray,
     tray_on: bool,
@@ -97,8 +101,9 @@ impl App {
                 self.rows[2].push(None, "not available".into());
             }
         }
+        self.usage = self.claude.sample();
         if self.tray_on {
-            self.tray.update(&self.rows);
+            self.tray.update(&self.rows, &self.usage);
         }
         self.draw_strip();
     }
@@ -112,7 +117,7 @@ impl App {
             self.strip = Strip::new(self.instance);
         }
         if let Some(strip) = &mut self.strip {
-            let _ = strip.draw(&self.rows, weather::now());
+            let _ = strip.draw(&self.rows, &self.usage, weather::now());
         }
     }
 }
@@ -154,7 +159,7 @@ fn main() -> Result<()> {
             0,
             0,
             WIDTH as i32,
-            HEIGHT as i32,
+            ui::height(0) as i32,
             None,
             None,
             Some(instance),
@@ -175,6 +180,8 @@ fn main() -> Result<()> {
             nvml: Nvml::open(),
             gpu_wait: GPU_RETRY,
             rows: [Row::new("CPU"), Row::new("RAM"), Row::new("GPU")],
+            claude: Claude::default(),
+            usage: Vec::new(),
             painter: Painter::new()?,
             tray: Tray::new(hwnd, WM_TRAY),
             tray_on: settings::tray(),
@@ -207,6 +214,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_TIMER => {
                 with_app(App::tick);
                 if IsWindowVisible(hwnd).as_bool() {
+                    fit(hwnd);
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             }
@@ -215,7 +223,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let _ = GetClientRect(hwnd, &mut r);
                 let dpi = GetDpiForWindow(hwnd) as f32;
                 with_app(|a| {
-                    a.painter.paint(hwnd, (r.right as u32, r.bottom as u32), dpi, &a.rows)
+                    let size = (r.right as u32, r.bottom as u32);
+                    a.painter.paint(hwnd, size, dpi, &a.rows, &a.usage)
                 });
                 let _ = ValidateRect(Some(hwnd), None);
             }
@@ -267,7 +276,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let old = with_app(|a| {
                     a.tray.lost();
                     if a.tray_on {
-                        a.tray.update(&a.rows);
+                        a.tray.update(&a.rows, &a.usage);
                     }
                     a.strip.take()
                 });
@@ -304,12 +313,24 @@ unsafe fn open(hwnd: HWND, at: POINT) {
     let _ = SetWindowPos(hwnd, None, area.left, area.top, 0, 0, quiet | SWP_NOSIZE);
     let dpi = GetDpiForWindow(hwnd) as f32 / 96.0;
     let px = |v: f32| (v * dpi).round() as i32;
-    let (width, height, margin) = (px(WIDTH), px(HEIGHT), px(MARGIN));
+    let limits = with_app(|a| a.usage.len()).unwrap_or(0);
+    let (width, height, margin) = (px(WIDTH), px(ui::height(limits)), px(MARGIN));
     let x = (at.x - width / 2).min(area.right - margin - width).max(area.left + margin);
     let y = area.bottom - margin - height;
     let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, width, height, SWP_SHOWWINDOW);
     let _ = SetForegroundWindow(hwnd);
     let _ = InvalidateRect(Some(hwnd), None, false);
+}
+
+/// Grows or shrinks the open panel, bottom edge fixed, when the number of limits changes.
+unsafe fn fit(hwnd: HWND) {
+    let limits = with_app(|a| a.usage.len()).unwrap_or(0);
+    let height = (ui::height(limits) * GetDpiForWindow(hwnd) as f32 / 96.0).round() as i32;
+    let mut r = RECT::default();
+    if GetWindowRect(hwnd, &mut r).is_ok() && r.bottom - r.top != height {
+        let quiet = SWP_NOZORDER | SWP_NOACTIVATE;
+        let _ = SetWindowPos(hwnd, None, r.left, r.bottom - height, r.right - r.left, height, quiet);
+    }
 }
 
 unsafe fn hide(hwnd: HWND) {
@@ -347,7 +368,7 @@ unsafe fn menu(hwnd: HWND, at: POINT) {
             with_app(|a| {
                 a.tray_on = !tray_on;
                 if a.tray_on {
-                    a.tray.update(&a.rows);
+                    a.tray.update(&a.rows, &a.usage);
                 } else {
                     a.tray.remove();
                 }

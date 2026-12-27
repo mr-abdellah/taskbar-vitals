@@ -1,4 +1,5 @@
 //! The tray icon: one live bar each for CPU, RAM and GPU, with the numbers as tooltip.
+use crate::claude::Usage;
 use crate::ui::{Row, ACCENT, HOT, HOT_FROM};
 use windows::core::Result;
 use windows::Win32::Foundation::HWND;
@@ -27,7 +28,7 @@ impl Tray {
         self.added = false;
     }
 
-    pub fn update(&mut self, rows: &[Row; 3]) {
+    pub fn update(&mut self, rows: &[Row; 3], usage: &[Usage]) {
         let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
         let bars = [0, 1, 2].map(|i| {
             let v = rows[i].value.unwrap_or(0.0).clamp(0.0, 100.0);
@@ -37,20 +38,20 @@ impl Tray {
             if let Ok(icon) = unsafe { draw(size, bars) } {
                 let old = std::mem::replace(&mut self.icon, icon);
                 self.shown = Some((size, bars));
-                self.send(rows);
+                self.send(rows, usage);
                 let _ = unsafe { DestroyIcon(old) };
                 return;
             }
         }
-        self.send(rows);
+        self.send(rows, usage);
     }
 
-    fn send(&mut self, rows: &[Row; 3]) {
+    fn send(&mut self, rows: &[Row; 3], usage: &[Usage]) {
         let mut data = self.data();
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         data.uCallbackMessage = self.message;
         data.hIcon = self.icon;
-        let tip: Vec<String> = rows
+        let mut tip: Vec<String> = rows
             .iter()
             .map(|r| match r.value {
                 Some(v) => format!("{} {v:.0}%   {}", r.label, r.detail),
@@ -58,6 +59,10 @@ impl Tray {
             })
             .map(|line| line.trim_end().to_string())
             .collect();
+        let claude: Vec<String> = usage.iter().map(|u| format!("{} {:.0}%", u.label, u.used)).collect();
+        if !claude.is_empty() {
+            tip.push(claude.join("   "));
+        }
         let room = data.szTip.len() - 1;
         for (to, from) in data.szTip[..room].iter_mut().zip(tip.join("\n").encode_utf16()) {
             *to = from;

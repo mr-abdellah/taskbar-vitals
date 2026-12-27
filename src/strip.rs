@@ -1,9 +1,10 @@
-//! The taskbar strip: weather, then CPU, RAM and GPU, inside the left end of the taskbar.
+//! The taskbar strip: weather, CPU, RAM and GPU, then Claude's limits, inside the left end of the taskbar.
 //!
 //! It is a child window of the taskbar, so it hides with it (full-screen games, auto-hide)
 //! and never fights over "always on top". It is layered with per-pixel alpha, so the
 //! taskbar's own background shows through and the text sits on it like the clock's does.
 //! Drawn by Direct2D in software, like the panel, so the GPU numbers stay honest.
+use crate::claude::Usage;
 use crate::ui::{Row, ACCENT, HOT, HOT_FROM};
 use crate::weather::{self, Weather};
 use std::f32::consts::TAU;
@@ -103,7 +104,12 @@ impl Strip {
         }
     }
 
-    pub fn draw(&mut self, rows: &[Row; 3], weather: Option<Weather>) -> Result<()> {
+    pub fn draw(
+        &mut self,
+        rows: &[Row; 3],
+        usage: &[Usage],
+        weather: Option<Weather>,
+    ) -> Result<()> {
         unsafe {
             let mut client = RECT::default();
             GetClientRect(self.taskbar, &mut client)?;
@@ -116,14 +122,13 @@ impl Strip {
             let dpi = GetDpiForWindow(self.taskbar).max(96) as f32;
             let scale = dpi / 96.0;
             let h = height as f32 / scale;
-            let layout = self.pen.layout(rows, weather)?;
+            let layout = self.pen.layout(rows, usage, weather)?;
             let px = (layout.width * scale).ceil() as i32;
-            let place = RECT {
-                left: (LEFT * scale).round() as i32,
-                top: 0,
-                right: (LEFT * scale).round() as i32 + px,
-                bottom: height,
+            let left = match windows10_tray_left(self.taskbar) {
+                Some(tray) => (tray - px).max(0),
+                None => (LEFT * scale).round() as i32,
             };
+            let place = RECT { left, top: 0, right: left + px, bottom: height };
             let quiet = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
             if self.placed != place {
                 let (x, w) = (place.left, place.right - place.left);
@@ -142,7 +147,7 @@ impl Strip {
             }
             let canvas = self.canvas.as_ref().unwrap();
             let hover = HOVER.load(Ordering::Relaxed);
-            if let Err(e) = self.pen.paint(&canvas.target, &layout, rows, h, hover) {
+            if let Err(e) = self.pen.paint(&canvas.target, &layout, h, hover) {
                 self.canvas = None;
                 return Err(e);
             }
@@ -166,6 +171,21 @@ impl Strip {
             )
         }
     }
+}
+
+/// Where the tray area starts, in taskbar coordinates, on Windows 10 only. There the left end
+/// belongs to the Start button and the pinned apps, so the strip goes beside the tray instead.
+/// The Windows 11 taskbar is recognised by its XAML host window.
+unsafe fn windows10_tray_left(taskbar: HWND) -> Option<i32> {
+    let xaml = w!("Windows.UI.Composition.DesktopWindowContentBridge");
+    if FindWindowExW(Some(taskbar), None, xaml, None).is_ok() {
+        return None;
+    }
+    let tray = FindWindowExW(Some(taskbar), None, w!("TrayNotifyWnd"), None).ok()?;
+    let (mut bar, mut area) = (RECT::default(), RECT::default());
+    GetWindowRect(taskbar, &mut bar).ok()?;
+    GetWindowRect(tray, &mut area).ok()?;
+    Some(area.left - bar.left)
 }
 
 impl Drop for Strip {
@@ -244,9 +264,10 @@ impl Drop for Canvas {
 struct Layout {
     width: f32,
     weather: Option<(IDWriteTextLayout, IDWriteTextLayout, IDWriteTextLayout)>,
-    /// x of the line between weather and meters.
-    divider: Option<f32>,
-    meters: Vec<(f32, IDWriteTextLayout, IDWriteTextLayout)>,
+    /// x of the lines between weather, meters and Claude's limits.
+    dividers: Vec<f32>,
+    /// x, reading, its text, label.
+    meters: Vec<(f32, Option<f32>, IDWriteTextLayout, IDWriteTextLayout)>,
 }
 
 struct Pen {
@@ -304,9 +325,14 @@ impl Pen {
         unsafe { self.dw.CreateTextLayout(&s, format, 600.0, 100.0) }
     }
 
-    fn layout(&self, rows: &[Row; 3], weather: Option<Weather>) -> Result<Layout> {
+    fn layout(
+        &self,
+        rows: &[Row; 3],
+        usage: &[Usage],
+        weather: Option<Weather>,
+    ) -> Result<Layout> {
         let mut x = PAD;
-        let mut out = Layout { width: 0.0, weather: None, divider: None, meters: Vec::new() };
+        let mut out = Layout { width: 0.0, weather: None, dividers: Vec::new(), meters: Vec::new() };
         if let Some(w) = weather {
             let (icon, words) = weather::describe(w.code, w.day);
             let unit = if w.fahrenheit { 'F' } else { 'C' };
@@ -317,14 +343,19 @@ impl Pen {
             let text = metrics(&temperature)?.0.max(metrics(&words)?.0);
             out.weather = Some((self.text(icon, &self.icon)?, temperature, words));
             x += ICON + 6.0 + text + GAP;
-            out.divider = Some(x - GAP / 2.0);
+            out.dividers.push(x - GAP / 2.0);
         }
-        for row in rows {
-            let value = row.value.map_or("–".into(), |v| format!("{v:.0}%"));
+        let system = rows.iter().map(|r| (r.label, r.value));
+        let claude = usage.iter().map(|u| (u.label, Some(u.used)));
+        for (i, (label, reading)) in system.chain(claude).enumerate() {
+            if i == rows.len() {
+                out.dividers.push(x - GAP / 2.0);
+            }
+            let value = reading.map_or("–".into(), |v| format!("{v:.0}%"));
             let value = self.text(&value, &self.big)?;
-            let label = self.text(row.label, &self.small)?;
+            let label = self.text(label, &self.small)?;
             let text = metrics(&label)?.0.max(self.value_width);
-            out.meters.push((x, value, label));
+            out.meters.push((x, reading, value, label));
             x += RING * 2.0 + BESIDE_RING + text + GAP;
         }
         out.width = x - GAP + PAD;
@@ -335,7 +366,6 @@ impl Pen {
         &self,
         t: &ID2D1DCRenderTarget,
         l: &Layout,
-        rows: &[Row; 3],
         h: f32,
         hover: bool,
     ) -> Result<()> {
@@ -343,7 +373,7 @@ impl Pen {
         t.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         // Almost clear, not fully: a pixel with no alpha at all lets clicks fall through.
         t.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 / 255.0 }));
-        let drawn = self.content(t, l, rows, h, hover);
+        let drawn = self.content(t, l, h, hover);
         t.EndDraw(None, None).and(drawn)
     }
 
@@ -351,7 +381,6 @@ impl Pen {
         &self,
         t: &ID2D1DCRenderTarget,
         l: &Layout,
-        rows: &[Row; 3],
         h: f32,
         hover: bool,
     ) -> Result<()> {
@@ -368,15 +397,15 @@ impl Pen {
             t.DrawTextLayout(at, icon, &text, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             two_lines(t, PAD + ICON + 6.0, cy, (temperature, &text), (words, &muted))?;
         }
-        if let Some(x) = l.divider {
+        for &x in &l.dividers {
             let line = brush(0xffffff, 0.16)?;
             let (top, bottom) = (Vector2 { X: x, Y: cy - 11.0 }, Vector2 { X: x, Y: cy + 11.0 });
             t.DrawLine(top, bottom, &line, 1.0, None);
         }
-        for ((x, value, label), row) in l.meters.iter().zip(rows) {
-            let hot = row.value.is_some_and(|v| v >= HOT_FROM);
+        for (x, reading, value, label) in &l.meters {
+            let hot = reading.is_some_and(|v| v >= HOT_FROM);
             let accent = if hot { HOT } else { ACCENT };
-            self.ring(t, Vector2 { X: x + RING, Y: cy }, row.value, accent)?;
+            self.ring(t, Vector2 { X: x + RING, Y: cy }, *reading, accent)?;
             let number = brush(if hot { HOT } else { TEXT }, 1.0)?;
             two_lines(t, x + RING * 2.0 + BESIDE_RING, cy, (value, &number), (label, &muted))?;
         }
